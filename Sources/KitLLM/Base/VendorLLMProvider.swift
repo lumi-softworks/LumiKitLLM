@@ -618,6 +618,13 @@ final class StreamingAccumulator: @unchecked Sendable {
     private var images: [MessageImage] = []
     private var finished = false
     private var failure: Error?
+    /// 已经收到过真实参数片段的调用槽位。
+    ///
+    /// Anthropic 的 `content_block_start` 用 `"{}"` 占位，不能把它当成
+    /// 「参数已完整」的证据；OpenAI 的占位是空串。
+    private var argumentFragmentReceived: Set<Int> = []
+    /// 已经向下游发出「参数完整」通知的调用槽位（每个调用只通知一次）。
+    private var completedToolCallIndices: Set<Int> = []
 
     func consume(
         _ chunk: StreamChunk,
@@ -698,6 +705,9 @@ final class StreamingAccumulator: @unchecked Sendable {
             for call in calls {
                 let index = chunk.toolCallIndex ?? nextIndex()
                 upsertToolCall(index: index, call: call)
+                if !call.arguments.isEmpty, call.arguments != "{}" {
+                    argumentFragmentReceived.insert(index)
+                }
             }
         } else if let partial = chunk.partialJson, !partial.isEmpty {
             // Anthropic provides the content-block index on every tool delta.
@@ -705,6 +715,30 @@ final class StreamingAccumulator: @unchecked Sendable {
             // stale index from a previous partial-json event.
             let index = chunk.toolCallIndex ?? toolCallOrder.last ?? 0
             upsertArguments(index: index, fragment: partial)
+            argumentFragmentReceived.insert(index)
+        }
+
+        // 工具调用参数完整通知（#1318）。
+        //
+        // AgentLoop 靠这次通知在模型响应结束前提前执行只读工具。两种协议
+        // 的「结束」信号不同：Anthropic 有显式的 `content_block_stop`；
+        // OpenAI 只有在参数 JSON 自身完整时才能判断，因此对每个槽位在参数
+        // 可解析为 JSON 对象后通知一次。缺 id/name 或参数占位时都不通知。
+        var completedCalls: [ToolCall] = []
+        if chunk.eventType == .contentBlockStop, let index = chunk.toolCallIndex {
+            if let call = completedToolCall(index: index, requiresArgumentFragment: false) {
+                completedCalls.append(call)
+            }
+        }
+        for index in toolCallOrder where !completedToolCallIndices.contains(index) {
+            if let call = completedToolCall(index: index, requiresArgumentFragment: true) {
+                completedCalls.append(call)
+            }
+        }
+        for call in completedCalls {
+            await onChunk(LLMStreamChunk(toolCalls: [
+                LLMToolCall(id: call.id, name: call.name, arguments: call.arguments)
+            ]))
         }
 
         if chunk.isDone {
@@ -775,5 +809,30 @@ final class StreamingAccumulator: @unchecked Sendable {
             toolCalls[index] = ToolCall(id: "", name: "", arguments: fragment)
             if !toolCallOrder.contains(index) { toolCallOrder.append(index) }
         }
+    }
+
+    /// 判断槽位是否已具备完整的工具调用身份与参数，并在首次满足时标记。
+    private func completedToolCall(
+        index: Int,
+        requiresArgumentFragment: Bool
+    ) -> ToolCall? {
+        guard !completedToolCallIndices.contains(index),
+              let call = toolCalls[index],
+              !call.id.isEmpty,
+              !call.name.isEmpty,
+              !(requiresArgumentFragment && !argumentFragmentReceived.contains(index)),
+              Self.isCompleteJSONObject(call.arguments) else {
+            return nil
+        }
+        completedToolCallIndices.insert(index)
+        return call
+    }
+
+    private static func isCompleteJSONObject(_ arguments: String) -> Bool {
+        guard let data = arguments.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) else {
+            return false
+        }
+        return object is [String: Any]
     }
 }

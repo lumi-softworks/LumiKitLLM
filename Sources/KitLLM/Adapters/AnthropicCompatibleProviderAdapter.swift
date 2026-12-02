@@ -507,7 +507,13 @@ public struct AnthropicCompatibleProviderAdapter: Sendable {
 
             // 处理内容块停止
             if effectiveEventType == "content_block_stop" {
-                return StreamChunk(eventType: .contentBlockStop, rawEvent: text)
+                // 带上块索引：累积器靠它判断哪个 tool_use 块的参数已经完整
+                // （#1318），无参调用没有 input_json_delta，只能在这里收尾。
+                return StreamChunk(
+                    toolCallIndex: json["index"] as? Int,
+                    eventType: .contentBlockStop,
+                    rawEvent: text
+                )
             }
 
             return StreamChunk(eventType: .unknown, rawEvent: text)
